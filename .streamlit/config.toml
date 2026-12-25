@@ -1,3 +1,9 @@
+[server]
+showEmailPrompt = false
+
+[browser]
+gatherUsageStats = false
+
 [theme]
 primaryColor = "#2563eb"
 backgroundColor = "#ffffff"
