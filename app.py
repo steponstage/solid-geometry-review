@@ -1,4 +1,4 @@
-"""Streamlit app: explore cube sections, take a quiz and review records."""
+"""Streamlit app: 3-D geometry lab, equation plotter and exam review center."""
 
 from __future__ import annotations
 
@@ -8,6 +8,12 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from core.equations import (
+    EquationInputError,
+    EquationPlotError,
+    EquationResult,
+    analyze_equation,
+)
 from core.geometry import (
     format_plane_equation,
     normal_from_angles,
@@ -23,13 +29,29 @@ from core.presets import (
 )
 from core.storage import get_attempts, record_attempt
 from core.tutor import explain_section, llm_available
-from core.visualize import build_figure
+from core.visualize import build_equation_figure, build_figure
+from ui.review_center import render_review_center
 
 st.set_page_config(
-    page_title="空间截面 · 立体几何复习器",
+    page_title="空间截面 · AI 数学复习器",
     page_icon="🧊",
     layout="wide",
 )
+
+
+def _load_streamlit_cloud_secrets() -> None:
+    """Make Streamlit Cloud secrets visible to the core LLM helper.
+
+    Streamlit promotes top-level scalar secrets to environment variables when
+    the secrets store is loaded.  Calling this explicitly means the optional
+    ``LLM_API_KEY`` secret works on Community Cloud as well as in local .env.
+    """
+
+    try:
+        st.secrets.load_if_toml_exists()
+    except Exception:
+        # No secrets file locally is perfectly fine.
+        pass
 
 
 def _init_state() -> None:
@@ -39,6 +61,7 @@ def _init_state() -> None:
         st.session_state["phi_deg"] = preset.phi_deg
         st.session_state["plane_t"] = preset.t
     st.session_state.setdefault("show_section", True)
+    st.session_state.setdefault("show_axes", True)
     st.session_state.setdefault("explore_ai_text", "")
     st.session_state.setdefault("explore_ai_source", "")
     st.session_state.setdefault("explore_ai_notice", "")
@@ -52,6 +75,13 @@ def _init_state() -> None:
     st.session_state.setdefault("quiz_ai_text", "")
     st.session_state.setdefault("quiz_ai_source", "")
     st.session_state.setdefault("quiz_ai_notice", "")
+
+    st.session_state.setdefault("equation_input_1", "x**2 + y**2 + z**2 = 4")
+    st.session_state.setdefault("equation_input_2", "z = x**2 + y**2")
+    st.session_state.setdefault("equation_bound", 4.0)
+    st.session_state.setdefault("equation_signature", None)
+    st.session_state.setdefault("equation_results", [])
+    st.session_state.setdefault("equation_errors", [])
 
 
 def _clear_explore_ai() -> None:
@@ -105,6 +135,7 @@ def _render_explore() -> None:
         figure = build_figure(
             section,
             show_section=show_section,
+            show_axes=bool(st.session_state["show_axes"]),
             uirevision="explore",
         )
         st.plotly_chart(
@@ -165,6 +196,7 @@ def _render_explore() -> None:
             help="0 过正方体中心；越接近 ±0.98 越靠近顶点或棱。",
         )
         st.checkbox("显示截面与答案", key="show_section")
+        st.checkbox("显示坐标轴", key="show_axes")
         st.caption(f"平面方程：{format_plane_equation(normal, offset)}")
 
         with st.container(border=True):
@@ -199,6 +231,16 @@ def _render_explore() -> None:
                     st.session_state["explore_ai_notice"],
                 )
 
+        if show_section and section.sides >= 3:
+            with st.expander("查看截面顶点坐标"):
+                coordinates = pd.DataFrame(section.points, columns=["x", "y", "z"])
+                coordinates.insert(
+                    0,
+                    "顶点",
+                    [chr(ord("A") + index) for index in range(len(coordinates))],
+                )
+                st.dataframe(coordinates.round(3), hide_index=True)
+
 
 def _render_quiz() -> None:
     quiz_round = int(st.session_state["quiz_round"])
@@ -221,6 +263,7 @@ def _render_quiz() -> None:
         figure = build_figure(
             section,
             show_section=revealed,
+            show_axes=bool(st.session_state["show_axes"]),
             uirevision=f"quiz-{quiz_round}",
         )
         st.plotly_chart(
@@ -323,6 +366,112 @@ def _render_quiz() -> None:
             )
 
 
+def _analyze_equations(
+    eq1: str, eq2: str, bound: float
+) -> tuple[list[tuple[str, EquationResult]], list[str]]:
+    results: list[tuple[str, EquationResult]] = []
+    errors: list[str] = []
+    for index, text in enumerate((eq1, eq2), start=1):
+        source = text.strip()
+        if not source:
+            continue
+        label = f"曲面 {index}"
+        try:
+            result = analyze_equation(source, bound=bound)
+        except (EquationInputError, EquationPlotError) as exc:
+            errors.append(f"{label}：{exc}")
+        except Exception:
+            errors.append(f"{label}：计算失败，请检查方程或换一个更简单的写法。")
+        else:
+            results.append((label, result))
+    return results, errors
+
+
+def _render_equation_plotter() -> None:
+    input_col, plot_col = st.columns([1.05, 1.7])
+
+    with input_col:
+        st.markdown("#### 输入方程，自动生成 3D 曲面")
+        st.caption(
+            "例如球面 x^2 + y^2 + z^2 = 4，以及曲面 z = x^2 + y^2。"
+            "支持 `^` 或 `**` 表示乘方。"
+        )
+        with st.form("equation_form", clear_on_submit=False):
+            st.text_input(
+                "曲面方程 1",
+                key="equation_input_1",
+                help="例如 x**2 + y**2 + z**2 = 4，或 z = x**2 + y**2。",
+            )
+            st.text_input(
+                "曲面方程 2（可选）",
+                key="equation_input_2",
+                help="可以再输入一个方程，与第一个曲面一起显示。",
+            )
+            st.number_input(
+                "显示范围 ±R",
+                min_value=1.0,
+                max_value=20.0,
+                step=0.5,
+                key="equation_bound",
+                help="三个坐标轴都会显示在 [-R, R] 范围内。",
+            )
+            st.form_submit_button("生成图形", type="primary")
+
+        eq1 = str(st.session_state.get("equation_input_1", ""))
+        eq2 = str(st.session_state.get("equation_input_2", ""))
+        bound = float(st.session_state.get("equation_bound", 4.0))
+        signature = (eq1.strip(), eq2.strip(), round(bound, 6))
+
+        if signature != st.session_state.get("equation_signature"):
+            with st.spinner("正在计算曲面..."):
+                results, errors = _analyze_equations(eq1, eq2, bound)
+            st.session_state["equation_signature"] = signature
+            st.session_state["equation_results"] = results
+            st.session_state["equation_errors"] = errors
+        else:
+            results = st.session_state.get("equation_results", [])
+            errors = st.session_state.get("equation_errors", [])
+
+        for error in errors:
+            st.error(error)
+
+        if results:
+            for label, result in results:
+                st.markdown(f"**{label}** · {result.summary}")
+        elif not errors:
+            st.info("请输入至少一个方程。")
+
+        with st.expander("支持的写法与限制"):
+            st.markdown(
+                "- 支持 `x`、`y`、`z`，以及 `sin`、`cos`、`tan`、`sqrt`、`exp`、`log` 等函数。\n"
+                "- 支持 `z = f(x, y)`、`y = f(x, z)`、`x = f(y, z)` 和能对其中一个变量求解的隐式方程。\n"
+                "- 支持 `2x` 这种简写乘法和 `x^2` 这种乘方写法。\n"
+                "- 当前不会计算两个曲面的交线；如果某个隐式方程无法对 x/y/z 求解，暂时无法绘制。"
+            )
+
+    with plot_col:
+        if results:
+            figure = build_equation_figure(
+                [result for _, result in results],
+                labels=[label for label, _ in results],
+                bound=bound,
+            )
+            st.plotly_chart(
+                figure,
+                theme=None,
+                config={
+                    "displaylogo": False,
+                    "scrollZoom": True,
+                    "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+                },
+            )
+            st.caption(
+                "坐标轴刻度显示 x、y、z 的取值；把鼠标悬停在曲面上可以查看对应坐标。"
+            )
+        else:
+            st.info("在左侧输入方程并点击“生成图形”。")
+
+
 def _render_records() -> None:
     attempts = get_attempts()
     if attempts.empty:
@@ -385,30 +534,41 @@ def _render_records() -> None:
     st.caption("记录只保存在本机 data/progress.db；记录文件不会提交到公开仓库。")
 
 
+_load_streamlit_cloud_secrets()
 _init_state()
 
-st.title("🧊 空间截面 · 立体几何复习器")
+st.title("🧊 空间截面 · AI 数学复习器")
 st.markdown(
     "拖动正方体，调整切割平面，观察**截面**怎样在三角形、四边形、五边形和六边形之间变化。"
-    "先猜一猜，再用 3D 模型验证。"
+    "先猜一猜，再用 3D 模型验证；也可以输入方程自动画出球面、平面等 3D 曲面，"
+    "或导入书本和试卷，生成知识框架、错题集与强化练习。"
 )
 
-explore_tab, quiz_tab, records_tab = st.tabs(["探究截面", "猜一猜", "学习记录"])
+explore_tab, equation_tab, quiz_tab, review_tab, records_tab = st.tabs(
+    ["探究截面", "方程绘图", "猜一猜", "复习中心", "学习记录"]
+)
 
 with explore_tab:
     _render_explore()
 
+with equation_tab:
+    _render_equation_plotter()
+
 with quiz_tab:
     _render_quiz()
+
+with review_tab:
+    render_review_center()
 
 with records_tab:
     _render_records()
 
 with st.expander("关于这个小工具"):
     st.markdown(
-        "几何计算由 Python + NumPy 完成，AI 只负责把已经算出的结果讲给学生听，"
-        "不参与判断截面形状。配置 `LLM_API_KEY` 后使用 DeepSeek/OpenAI 兼容接口；"
-        "没有配置时自动使用本地规则讲解。\n\n"
-        "当前版本聚焦正方体截面。后续计划加入：导入书本章节生成知识框架、"
-        "导入试卷生成错题集、按薄弱知识点生成强化练习。"
+        "**3D 几何**：截面和切割平面由 Python + NumPy 计算，AI 只负责讲解。"
+        "方程绘图使用 SymPy 解析，支持能解出 x、y 或 z 的方程。\n\n"
+        "**复习中心**：可以导入文字版教材/试卷（需要配置 `LLM_API_KEY`），"
+        "生成知识框架、错题集、薄弱点统计和强化练习；没有 Key 时可以加载内置示例体验完整流程。"
+        "复习数据保存在当前浏览器会话中，刷新页面会清空。\n\n"
+        "AI 生成的内容可能有误，请核对；几何结论以程序计算为准。"
     )

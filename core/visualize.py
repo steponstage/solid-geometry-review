@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Sequence
+
 import numpy as np
 import plotly.graph_objects as go
 
+from .equations import EquationResult
 from .geometry import (
     Section,
     cube_edges,
@@ -18,6 +21,7 @@ EDGE_COLOR = "#25355f"
 PLANE_COLOR = "#f59e0b"
 SECTION_COLOR = "#f05252"
 SECTION_LINE = "#b91c1c"
+EQUATION_COLORS = ("#2563eb", "#f97316", "#0f9d84")
 
 
 def _cube_triangles() -> tuple[list[int], list[int], list[int]]:
@@ -67,11 +71,42 @@ def _plane_patch(section: Section) -> np.ndarray:
     return corners
 
 
+def _scene_layout(bound: float, show_axes: bool) -> dict:
+    axis_range = [-bound, bound]
+
+    def axis(title: str) -> dict:
+        if not show_axes:
+            return dict(visible=False, range=axis_range)
+        return dict(
+            title=title,
+            visible=True,
+            range=axis_range,
+            showgrid=True,
+            gridcolor="#e2e8f0",
+            zeroline=True,
+            zerolinecolor="#94a3b8",
+            showbackground=True,
+            backgroundcolor="#f8fafc",
+            tickfont=dict(size=11),
+        )
+
+    return dict(
+        xaxis=axis("x"),
+        yaxis=axis("y"),
+        zaxis=axis("z"),
+        aspectmode="cube",
+        dragmode="orbit",
+        camera=dict(eye=dict(x=1.5, y=1.5, z=1.2)),
+        bgcolor="rgba(0,0,0,0)",
+    )
+
+
 def build_figure(
     section: Section,
     *,
     show_section: bool = True,
     show_plane: bool = True,
+    show_axes: bool = False,
     uirevision: str | None = None,
     height: int = 560,
 ) -> go.Figure:
@@ -196,15 +231,96 @@ def build_figure(
             bgcolor="rgba(0,0,0,0)",
             font=dict(size=12),
         ),
-        scene=dict(
-            xaxis=dict(visible=False, range=[-1.9, 1.9]),
-            yaxis=dict(visible=False, range=[-1.9, 1.9]),
-            zaxis=dict(visible=False, range=[-1.9, 1.9]),
-            aspectmode="cube",
-            dragmode="orbit",
-            camera=dict(eye=dict(x=1.6, y=1.6, z=1.2)),
+        scene=_scene_layout(1.9, show_axes),
+        uirevision=uirevision,
+    )
+    return figure
+
+
+def build_equation_figure(
+    results: Sequence[EquationResult],
+    *,
+    labels: Sequence[str] | None = None,
+    bound: float = 4.0,
+    height: int = 620,
+    uirevision: str = "equations",
+) -> go.Figure:
+    """Render one or two parsed equations as 3-D surfaces with axes."""
+
+    figure = go.Figure()
+
+    for equation_index, result in enumerate(results):
+        color = EQUATION_COLORS[equation_index % len(EQUATION_COLORS)]
+        label = (
+            labels[equation_index]
+            if labels is not None and equation_index < len(labels)
+            else f"曲面 {equation_index + 1}"
+        )
+        first_mesh = True
+        for mesh in result.meshes:
+            vertices = np.asarray(mesh.vertices, dtype=float)
+            triangles = np.asarray(mesh.triangles, dtype=int)
+            customdata = np.round(vertices, 3)
+            figure.add_trace(
+                go.Mesh3d(
+                    x=vertices[:, 0],
+                    y=vertices[:, 1],
+                    z=vertices[:, 2],
+                    i=triangles[:, 0],
+                    j=triangles[:, 1],
+                    k=triangles[:, 2],
+                    color=color,
+                    opacity=0.76,
+                    flatshading=False,
+                    lighting=dict(ambient=0.78, diffuse=0.5, specular=0.1, roughness=0.9),
+                    name=label,
+                    legendgroup=f"equation-{equation_index}",
+                    showlegend=first_mesh,
+                    customdata=customdata,
+                    hovertemplate=(
+                        "x=%{customdata[0]:.2f}"
+                        "<br>y=%{customdata[1]:.2f}"
+                        "<br>z=%{customdata[2]:.2f}"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+            first_mesh = False
+
+        if result.sphere is not None:
+            center = result.sphere.center
+            figure.add_trace(
+                go.Scatter3d(
+                    x=[center[0]],
+                    y=[center[1]],
+                    z=[center[2]],
+                    mode="markers",
+                    marker=dict(size=7, color=color, line=dict(color="#ffffff", width=1)),
+                    name="球心",
+                    showlegend=False,
+                    hovertext=(
+                        f"球心 ({center[0]:.2f}, {center[1]:.2f}, {center[2]:.2f})"
+                        f"<br>半径 {result.sphere.radius:.2f}"
+                    ),
+                    hovertemplate="%{hovertext}<extra></extra>",
+                )
+            )
+
+    figure.update_layout(
+        height=height,
+        margin=dict(l=0, r=0, t=8, b=0),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        showlegend=True,
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.0,
+            x=0.0,
             bgcolor="rgba(0,0,0,0)",
+            font=dict(size=12),
         ),
+        scene=_scene_layout(bound, True),
         uirevision=uirevision,
     )
     return figure
