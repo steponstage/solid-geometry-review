@@ -7,16 +7,21 @@ from core.review import (
     PracticeSetOut,
     ReviewInputError,
     analyze_weak_points,
+    build_review_snapshot,
     flatten_knowledge_points,
+    framework_to_markdown,
     generate_framework_with_ai,
     generate_practice_with_ai,
     make_wrong_book,
     parse_exam_with_ai,
+    parse_review_snapshot,
     parse_wrong_numbers,
+    practice_to_markdown,
     sample_exam,
     sample_framework,
     sample_practice,
     sample_wrong_numbers,
+    wrong_book_to_markdown,
 )
 
 
@@ -194,3 +199,54 @@ def test_generate_practice_prompt_call(monkeypatch):
     assert result["questions"][0]["answer_index"] == 0
     assert calls["model"] is PracticeSetOut
     assert "球面方程" in calls["user"]
+
+
+def test_snapshot_roundtrip_rebuilds_derived_data():
+    framework = sample_framework()
+    exam = sample_exam()
+    practice = sample_practice("球面方程")
+    snapshot = build_review_snapshot(
+        framework=framework,
+        exam=exam,
+        wrong_numbers_text="2, 5, 6, 8",
+        practice=practice,
+    )
+    restored = parse_review_snapshot(snapshot)
+    assert restored["framework"]["title"] == framework["title"]
+    assert len(restored["exam"]["questions"]) == len(exam["questions"])
+    assert restored["wrong_numbers"] == {2, 5, 6, 8}
+    assert [question["number"] for question in restored["wrong_book"]] == [2, 5, 6, 8]
+    assert restored["weak_points"] == analyze_weak_points(exam, {2, 5, 6, 8})
+    assert restored["practice"]["knowledge_point"] == "球面方程"
+    assert len(restored["practice"]["questions"]) == 2
+
+
+def test_snapshot_rejects_wrong_version_or_bad_numbers():
+    with pytest.raises(ReviewInputError):
+        parse_review_snapshot({"version": 999})
+    with pytest.raises(ReviewInputError):
+        parse_review_snapshot(
+            {
+                "version": 1,
+                "framework": None,
+                "exam": sample_exam(),
+                "wrong_numbers_text": "2, 99",
+                "practice": None,
+            }
+        )
+
+
+def test_markdown_exports_contain_content():
+    framework = sample_framework()
+    exam = sample_exam()
+    wrong_book = make_wrong_book(exam, {2, 5, 6, 8})
+    practice = sample_practice("球面方程")
+
+    framework_md = framework_to_markdown(framework)
+    assert "球面方程" in framework_md
+    wrong_md = wrong_book_to_markdown(wrong_book, exam["title"])
+    assert "错题集" in wrong_md
+    assert "第 2 题" in wrong_md
+    practice_md = practice_to_markdown(practice)
+    assert "强化练习" in practice_md
+    assert "答案" in practice_md

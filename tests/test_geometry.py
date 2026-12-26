@@ -7,6 +7,8 @@ from core.geometry import (
     angles_t_from_equation,
     format_plane_equation,
     normal_from_angles,
+    parse_point,
+    plane_from_three_points,
     plane_basis,
     section_from_angles,
     support,
@@ -119,3 +121,40 @@ def test_format_plane_equation():
     text = format_plane_equation([1, 0, 0], 0.5)
     assert text == "1.00x = 0.50"
     assert format_plane_equation([0, 0, 0.5], 0) == "0.50z = 0"
+
+
+def test_parse_point_accepts_common_formats():
+    assert np.allclose(parse_point("(1, -1, 0)"), [1, -1, 0])
+    assert np.allclose(parse_point("1/2 0 -0.5"), [0.5, 0, -0.5])
+    with pytest.raises(ValueError):
+        parse_point("(1, 0)")
+    with pytest.raises(ValueError):
+        parse_point("1, abc, 0")
+
+
+def test_plane_from_three_points_makes_hexagon_plane():
+    plane = plane_from_three_points(
+        (1, -1, 0),
+        (1, 0, -1),
+        (0, 1, -1),
+    )
+    section = section_from_angles(plane.theta_deg, plane.phi_deg, plane.t)
+    assert plane.t == pytest.approx(0.0, abs=1e-9)
+    assert section.sides == 6
+    assert section.shape_name == "正六边形"
+
+
+def test_plane_from_three_points_on_face():
+    plane = plane_from_three_points((0, 0, 1), (1, 0, 1), (0, 1, 1))
+    assert plane.t == pytest.approx(1.0)
+    assert plane.theta_deg == pytest.approx(0.0)
+    section = section_from_angles(plane.theta_deg, plane.phi_deg, plane.t)
+    assert section.sides == 4
+    assert section.shape_name == "正方形"
+
+
+def test_plane_from_three_points_rejects_collinear_or_missing_plane():
+    with pytest.raises(ValueError):
+        plane_from_three_points((0, 0, 0), (1, 0, 0), (2, 0, 0))
+    with pytest.raises(ValueError):
+        plane_from_three_points((0, 0, 2), (1, 0, 2), (0, 1, 2))

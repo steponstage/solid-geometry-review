@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import itertools
 import math
+import re
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -39,6 +41,17 @@ class Section:
     area: float
     normal: tuple[float, float, float]
     offset: float
+    t: float
+
+
+@dataclass(frozen=True)
+class PointPlane:
+    """A plane derived from three user-entered points."""
+
+    normal: tuple[float, float, float]
+    offset: float
+    theta_deg: float
+    phi_deg: float
     t: float
 
 
@@ -106,6 +119,83 @@ def angles_from_normal(normal: Sequence[float]) -> tuple[float, float]:
     else:
         phi = math.degrees(math.atan2(n[1], n[0])) % 360.0
     return theta, phi
+
+
+def parse_point(text: str) -> np.ndarray:
+    """Parse a point such as ``(1, -1, 0)`` or ``1/2, 0, -1``."""
+
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("请输入一个三维点，例如 (1, 0, -1)。")
+    cleaned = text.strip()
+    for old, new in {
+        "，": ",",
+        "（": "(",
+        "）": ")",
+        "－": "-",
+        "−": "-",
+    }.items():
+        cleaned = cleaned.replace(old, new)
+    cleaned = cleaned.strip("()[]{} ")
+    parts = [part for part in re.split(r"[,\s]+", cleaned) if part]
+    if len(parts) != 3:
+        raise ValueError("一个点需要三个坐标，例如 (1, 0, -1)。")
+    coordinates: list[float] = []
+    for part in parts:
+        try:
+            if "/" in part:
+                coordinates.append(float(Fraction(part)))
+            else:
+                coordinates.append(float(part))
+        except (ValueError, ZeroDivisionError) as exc:
+            raise ValueError(f"无法识别坐标“{part}”。请使用数字，例如 1、0.5 或 1/2。") from exc
+    return np.array(coordinates, dtype=float)
+
+
+def plane_from_three_points(
+    first: Sequence[float],
+    second: Sequence[float],
+    third: Sequence[float],
+) -> PointPlane:
+    """Return the plane through three non-collinear points.
+
+    The normal is oriented so that the relative position ``t`` is non-negative;
+    both choices describe the same plane.
+    """
+
+    points = [
+        np.asarray(point, dtype=float).reshape(-1)
+        for point in (first, second, third)
+    ]
+    if any(point.size != 3 for point in points):
+        raise ValueError("每个点都必须包含 3 个坐标。")
+
+    first_vector = points[1] - points[0]
+    second_vector = points[2] - points[0]
+    normal = np.cross(first_vector, second_vector)
+    length = float(np.linalg.norm(normal))
+    if length < 1e-9:
+        raise ValueError("三点共线，无法确定一个平面。")
+    normal = normal / length
+    offset = float(np.dot(normal, points[0]))
+
+    plane_support = support(normal)
+    t = offset / plane_support if plane_support > 0 else 0.0
+    if t < 0:
+        normal = -normal
+        offset = -offset
+        t = -t
+    if t > 1.0 + 1e-6:
+        raise ValueError("这三个点确定的平面没有与正方体相交。")
+    t = min(t, 1.0)
+
+    theta, phi = angles_from_normal(normal)
+    return PointPlane(
+        normal=tuple(float(value) for value in normal),
+        offset=float(offset),
+        theta_deg=theta,
+        phi_deg=phi,
+        t=float(t),
+    )
 
 
 def angles_t_from_equation(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from .ingest import truncate_text
 from .llm import call_json
@@ -204,6 +204,9 @@ class PracticeQuestionOut(BaseModel):
 class PracticeSetOut(BaseModel):
     knowledge_point: str = ""
     questions: list[PracticeQuestionOut] = Field(min_length=1)
+
+
+SNAPSHOT_VERSION = 1
 
 
 def normalize_framework(data: FrameworkOut | dict[str, Any]) -> dict[str, Any]:
@@ -430,3 +433,162 @@ def generate_practice_with_ai(
         "questions": [question.model_dump() for question in parsed.questions],
         "source": "ai",
     }
+
+
+def build_review_snapshot(
+    *,
+    framework: dict[str, Any] | None,
+    exam: dict[str, Any] | None,
+    wrong_numbers_text: str,
+    practice: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Create a portable JSON snapshot of the current review session."""
+
+    return {
+        "version": SNAPSHOT_VERSION,
+        "framework": framework,
+        "exam": exam,
+        "wrong_numbers_text": wrong_numbers_text,
+        "practice": practice,
+    }
+
+
+def parse_review_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate a saved snapshot and rebuild the derived review data."""
+
+    if not isinstance(payload, dict):
+        raise ReviewInputError("存档格式不正确：应该是一个 JSON 对象。")
+    if payload.get("version") != SNAPSHOT_VERSION:
+        raise ReviewInputError("不支持的存档版本，可能来自另一个版本的应用。")
+
+    try:
+        raw_framework = payload.get("framework")
+        framework = (
+            normalize_framework(FrameworkOut.model_validate(raw_framework))
+            if raw_framework is not None
+            else None
+        )
+        raw_exam = payload.get("exam")
+        exam = (
+            ExamOut.model_validate(raw_exam).model_dump()
+            if raw_exam is not None
+            else None
+        )
+    except ValidationError as exc:
+        raise ReviewInputError("存档里的知识框架或试卷数据结构不正确。") from exc
+
+    wrong_text = payload.get("wrong_numbers_text", "")
+    if not isinstance(wrong_text, str):
+        raise ReviewInputError("存档里的错题题号格式不正确。")
+
+    wrong_numbers: set[int] = set()
+    wrong_book: list[dict[str, Any]] = []
+    weak_points: list[dict[str, Any]] = []
+    if exam is not None:
+        valid_numbers = {int(question["number"]) for question in exam["questions"]}
+        wrong_numbers = parse_wrong_numbers(wrong_text, valid_numbers)
+        wrong_book = make_wrong_book(exam, wrong_numbers)
+        weak_points = analyze_weak_points(exam, wrong_numbers)
+
+    raw_practice = payload.get("practice")
+    practice: dict[str, Any] | None = None
+    if raw_practice is not None:
+        try:
+            parsed_practice = PracticeSetOut.model_validate(raw_practice)
+        except ValidationError as exc:
+            raise ReviewInputError("存档里的练习数据结构不正确。") from exc
+        source = raw_practice.get("source", "sample") if isinstance(raw_practice, dict) else "sample"
+        if source not in {"ai", "sample"}:
+            source = "sample"
+        practice = {
+            "knowledge_point": parsed_practice.knowledge_point,
+            "questions": [question.model_dump() for question in parsed_practice.questions],
+            "source": source,
+        }
+
+    if framework is None and exam is None and practice is None:
+        raise ReviewInputError("存档里没有可恢复的数据。")
+
+    return {
+        "framework": framework,
+        "exam": exam,
+        "wrong_numbers": wrong_numbers,
+        "wrong_numbers_text": wrong_text,
+        "wrong_book": wrong_book,
+        "weak_points": weak_points,
+        "practice": practice,
+    }
+
+
+def framework_to_markdown(framework: dict[str, Any] | None) -> str:
+    if not framework:
+        return ""
+    lines = [f"# {framework.get('title', '知识框架')}", ""]
+    for chapter in framework.get("chapters", []):
+        lines.append(f"## {chapter.get('title', '未命名章节')}")
+        if chapter.get("summary"):
+            lines.extend(["", chapter["summary"]])
+        for section in chapter.get("sections", []):
+            lines.extend(["", f"### {section.get('title', '未命名小节')}"])
+            for point in section.get("knowledge_points", []):
+                description = point.get("description", "")
+                lines.append(
+                    f"- **{point.get('name', '')}**"
+                    + (f"：{description}" if description else "")
+                )
+        lines.append("")
+    return "\n".join(lines).strip() + "\n"
+
+
+def wrong_book_to_markdown(
+    wrong_book: list[dict[str, Any]], exam_title: str = ""
+) -> str:
+    lines = ["# 错题集"]
+    if exam_title:
+        lines.append(f"\n来源：{exam_title}")
+    for question in wrong_book:
+        lines.extend(
+            [
+                "",
+                f"## 第 {question.get('number', '?')} 题 · "
+                f"{question.get('knowledge_point', '未分类')}",
+                "",
+                f"**题目**：{question.get('stem', '')}",
+            ]
+        )
+        for index, option in enumerate(question.get("options") or []):
+            lines.append(f"- {chr(ord('A') + index)}. {option}")
+        lines.extend(
+            [
+                "",
+                f"**标准答案**：{question.get('answer', '未知')}",
+                "",
+                f"**详解**：{question.get('explanation') or '暂无解析。'}",
+            ]
+        )
+    return "\n".join(lines).strip() + "\n"
+
+
+def practice_to_markdown(practice: dict[str, Any] | None) -> str:
+    if not practice:
+        return ""
+    source = "AI 生成，请核对" if practice.get("source") == "ai" else "示例题"
+    lines = [
+        f"# 强化练习：{practice.get('knowledge_point', '')}",
+        "",
+        f"来源：{source}",
+    ]
+    for index, question in enumerate(practice.get("questions", []), start=1):
+        lines.extend(["", f"## {index}. {question.get('stem', '')}"])
+        for option_index, option in enumerate(question.get("options", [])):
+            lines.append(f"- {chr(ord('A') + option_index)}. {option}")
+        answer_index = int(question.get("answer_index", 0))
+        lines.extend(
+            [
+                "",
+                f"**答案**：{chr(ord('A') + answer_index)}",
+                "",
+                f"**解析**：{question.get('explanation') or '暂无解析。'}",
+            ]
+        )
+    return "\n".join(lines).strip() + "\n"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 
 import pandas as pd
@@ -14,16 +15,21 @@ from core.llm import LLMError
 from core.review import (
     ReviewInputError,
     analyze_weak_points,
+    build_review_snapshot,
     flatten_knowledge_points,
+    framework_to_markdown,
     generate_framework_with_ai,
     generate_practice_with_ai,
     make_wrong_book,
     parse_exam_with_ai,
+    parse_review_snapshot,
     parse_wrong_numbers,
+    practice_to_markdown,
     sample_exam,
     sample_framework,
     sample_practice,
     sample_wrong_numbers,
+    wrong_book_to_markdown,
 )
 from core.tutor import llm_available
 
@@ -48,6 +54,7 @@ def _init_state() -> None:
         "rv_practice": None,
         "rv_practice_results": {},
         "rv_practice_error": "",
+        "rv_restore_error": "",
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -74,6 +81,28 @@ def _clear_exam_analysis(*, clear_wrong_text: bool = False) -> None:
     if clear_wrong_text:
         st.session_state["rv_wrong_numbers_text"] = ""
     st.session_state.pop("rv_practice_kp", None)
+
+
+def _apply_restored_snapshot(restored: dict) -> None:
+    st.session_state["rv_framework"] = restored["framework"]
+    st.session_state["rv_framework_error"] = ""
+    st.session_state["rv_exam"] = restored["exam"]
+    st.session_state["rv_exam_error"] = ""
+    st.session_state["rv_wrong_numbers"] = restored["wrong_numbers"]
+    st.session_state["rv_wrong_numbers_text"] = restored["wrong_numbers_text"]
+    st.session_state["rv_wrong_book"] = restored["wrong_book"]
+    st.session_state["rv_weak_points"] = restored["weak_points"]
+    st.session_state["rv_practice_error"] = ""
+    st.session_state["rv_restore_error"] = ""
+
+    practice = restored["practice"]
+    if practice is not None:
+        _set_practice(practice)
+        st.session_state["rv_practice_kp"] = practice.get("knowledge_point", "")
+    else:
+        st.session_state["rv_practice"] = None
+        st.session_state["rv_practice_results"] = {}
+        st.session_state.pop("rv_practice_kp", None)
 
 
 def _load_full_sample() -> None:
@@ -224,6 +253,13 @@ def _render_framework_tab() -> None:
                     st.markdown(
                         f"- **{point.get('name', '')}**：{point.get('description', '')}"
                     )
+    st.download_button(
+        "下载知识框架（Markdown）",
+        data=framework_to_markdown(framework),
+        file_name="knowledge_framework.md",
+        mime="text/markdown",
+        key="rv_download_framework",
+    )
 
 
 def _render_exam_tab() -> None:
@@ -355,6 +391,14 @@ def _render_exam_tab() -> None:
                 st.markdown(
                     f"**详解**：{question.get('explanation') or '暂无解析。'}"
                 )
+        exam_title = (exam or {}).get("title", "")
+        st.download_button(
+            "下载错题集（Markdown）",
+            data=wrong_book_to_markdown(wrong_book, exam_title),
+            file_name="wrong_questions.md",
+            mime="text/markdown",
+            key="rv_download_wrong_book",
+        )
 
 
 def _render_practice_tab() -> None:
@@ -488,6 +532,13 @@ def _render_practice_tab() -> None:
     st.caption(source_text)
     if source == "ai":
         st.warning("AI 生成的题目和解析可能有误，请检查后再使用。")
+    st.download_button(
+        "下载本次练习（含答案解析）",
+        data=practice_to_markdown(practice),
+        file_name="practice.md",
+        mime="text/markdown",
+        key="rv_download_practice",
+    )
 
     practice_id = str(practice.get("id", "default"))
     questions = practice.get("questions", [])
@@ -538,7 +589,10 @@ def render_review_center() -> None:
     _init_state()
     st.markdown("### 📚 复习中心")
     st.caption("教材 → 知识框架 → 试卷/错题 → 薄弱点 → 强化练习。")
-    st.caption("导入和解析的数据只保留在当前浏览器会话中；刷新页面会清空。")
+    st.caption(
+        "导入和解析的数据默认只在当前浏览器会话中；"
+        "可以用下方“保存 / 恢复复习数据”下载 JSON 存档。"
+    )
 
     sample_col, info_col = st.columns([1.1, 2.4])
     with sample_col:
@@ -558,6 +612,55 @@ def render_review_center() -> None:
             "未检测到 LLM_API_KEY：自动解析书本/试卷和 AI 出题暂不可用。"
             "可以先加载完整示例体验流程；配置 Key 后再导入自己的材料。"
         )
+
+    with st.expander("保存 / 恢复复习数据"):
+        st.caption(
+            "复习数据默认只在当前浏览器会话中。可以先下载存档，下次导入后恢复；"
+            "恢复会覆盖当前会话里的知识框架、试卷、错题和练习。"
+        )
+        has_data = any(
+            [
+                st.session_state.get("rv_framework"),
+                st.session_state.get("rv_exam"),
+                st.session_state.get("rv_practice"),
+            ]
+        )
+        snapshot = build_review_snapshot(
+            framework=st.session_state.get("rv_framework"),
+            exam=st.session_state.get("rv_exam"),
+            wrong_numbers_text=str(st.session_state.get("rv_wrong_numbers_text", "")),
+            practice=st.session_state.get("rv_practice"),
+        )
+        st.download_button(
+            "下载复习存档（JSON）",
+            data=json.dumps(snapshot, ensure_ascii=False, indent=2),
+            file_name="review_session.json",
+            mime="application/json",
+            disabled=not has_data,
+            key="rv_download_snapshot",
+        )
+        uploaded = st.file_uploader(
+            "导入复习存档",
+            type=["json"],
+            key="rv_restore_upload",
+        )
+        restore_clicked = st.button(
+            "恢复这份存档",
+            key="rv_restore_snapshot",
+            disabled=uploaded is None,
+        )
+        if restore_clicked:
+            try:
+                payload = json.loads(uploaded.getvalue().decode("utf-8"))
+                restored = parse_review_snapshot(payload)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                st.session_state["rv_restore_error"] = "这是无效的 JSON 存档文件。"
+            except ReviewInputError as exc:
+                st.session_state["rv_restore_error"] = str(exc)
+            else:
+                _apply_restored_snapshot(restored)
+        if st.session_state.get("rv_restore_error"):
+            st.error(st.session_state["rv_restore_error"])
 
     framework_tab, exam_tab, practice_tab = st.tabs(
         ["知识框架", "试卷错题本", "薄弱点练习"]

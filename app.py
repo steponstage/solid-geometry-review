@@ -17,6 +17,8 @@ from core.equations import (
 from core.geometry import (
     format_plane_equation,
     normal_from_angles,
+    parse_point,
+    plane_from_three_points,
     section_from_angles,
     support,
 )
@@ -83,11 +85,17 @@ def _init_state() -> None:
     st.session_state.setdefault("equation_results", [])
     st.session_state.setdefault("equation_errors", [])
 
+    st.session_state.setdefault("point_a_text", "1, -1, 0")
+    st.session_state.setdefault("point_b_text", "1, 0, -1")
+    st.session_state.setdefault("point_c_text", "0, 1, -1")
+    st.session_state.setdefault("explore_point_error", "")
+
 
 def _clear_explore_ai() -> None:
     st.session_state["explore_ai_text"] = ""
     st.session_state["explore_ai_source"] = ""
     st.session_state["explore_ai_notice"] = ""
+    st.session_state["explore_point_error"] = ""
 
 
 def _apply_preset(preset: Preset) -> None:
@@ -95,6 +103,23 @@ def _apply_preset(preset: Preset) -> None:
     st.session_state["phi_deg"] = preset.phi_deg
     st.session_state["plane_t"] = preset.t
     st.session_state["show_section"] = True
+    _clear_explore_ai()
+
+
+def _apply_three_points() -> None:
+    try:
+        first = parse_point(str(st.session_state.get("point_a_text", "")))
+        second = parse_point(str(st.session_state.get("point_b_text", "")))
+        third = parse_point(str(st.session_state.get("point_c_text", "")))
+        plane = plane_from_three_points(first, second, third)
+    except ValueError as exc:
+        st.session_state["explore_point_error"] = str(exc)
+        return
+    st.session_state["theta_deg"] = plane.theta_deg
+    st.session_state["phi_deg"] = plane.phi_deg
+    st.session_state["plane_t"] = plane.t
+    st.session_state["show_section"] = True
+    st.session_state["explore_point_error"] = ""
     _clear_explore_ai()
 
 
@@ -187,16 +212,30 @@ def _render_explore() -> None:
         )
         st.slider(
             "平面位置 t",
-            min_value=-0.98,
-            max_value=0.98,
+            min_value=-1.0,
+            max_value=1.0,
             step=None,
             format="%.2f",
             key="plane_t",
             on_change=_clear_explore_ai,
-            help="0 过正方体中心；越接近 ±0.98 越靠近顶点或棱。",
+            help="0 过正方体中心；±1 表示平面贴近或包含正方体表面。",
         )
         st.checkbox("显示截面与答案", key="show_section")
         st.checkbox("显示坐标轴", key="show_axes")
+
+        with st.expander("用三个点确定切割平面"):
+            st.caption("三点确定一个平面；平面需要与正方体相交。支持小数和分数。")
+            st.text_input("点 A", key="point_a_text", help="例如 (1, -1, 0)")
+            st.text_input("点 B", key="point_b_text", help="例如 (1, 0, -1)")
+            st.text_input("点 C", key="point_c_text", help="例如 (0, 1, -1)")
+            st.button(
+                "用这三个点确定平面",
+                key="apply_three_points",
+                on_click=_apply_three_points,
+            )
+            if st.session_state.get("explore_point_error"):
+                st.error(st.session_state["explore_point_error"])
+
         st.caption(f"平面方程：{format_plane_equation(normal, offset)}")
 
         with st.container(border=True):
@@ -569,6 +608,6 @@ with st.expander("关于这个小工具"):
         "方程绘图使用 SymPy 解析，支持能解出 x、y 或 z 的方程。\n\n"
         "**复习中心**：可以导入文字版教材/试卷（需要配置 `LLM_API_KEY`），"
         "生成知识框架、错题集、薄弱点统计和强化练习；没有 Key 时可以加载内置示例体验完整流程。"
-        "复习数据保存在当前浏览器会话中，刷新页面会清空。\n\n"
+        "复习数据默认保存在当前浏览器会话中，可在复习中心用 JSON 存档保存/恢复。\n\n"
         "AI 生成的内容可能有误，请核对；几何结论以程序计算为准。"
     )
