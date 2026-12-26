@@ -20,21 +20,31 @@ from core.review import (
     framework_to_markdown,
     generate_framework_with_ai,
     generate_practice_with_ai,
+    grade_exam_answers,
     make_wrong_book,
     parse_exam_with_ai,
     parse_review_snapshot,
     parse_wrong_numbers,
     practice_to_markdown,
+    sample_book_text,
     sample_exam,
     sample_framework,
     sample_practice,
     sample_wrong_numbers,
     wrong_book_to_markdown,
 )
+from core.textbook import chunk_textbook, find_evidence
 from core.tutor import llm_available
 
 FRAMEWORK_MAX_CHARS = 8000
 EXAM_MAX_CHARS = 8000
+AUTO_GRADE_STATUS_LABELS = {
+    "correct": "答对",
+    "wrong": "答错",
+    "uncertain": "需人工确认",
+    "unanswered": "未作答",
+    "no_answer": "标准答案未知",
+}
 
 
 def _init_state() -> None:
@@ -55,6 +65,10 @@ def _init_state() -> None:
         "rv_practice_results": {},
         "rv_practice_error": "",
         "rv_restore_error": "",
+        "rv_my_answers_text": "",
+        "rv_auto_grade_results": [],
+        "rv_auto_grade_error": "",
+        "rv_book_text": "",
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -78,6 +92,9 @@ def _clear_exam_analysis(*, clear_wrong_text: bool = False) -> None:
     st.session_state["rv_practice"] = None
     st.session_state["rv_practice_results"] = {}
     st.session_state["rv_practice_error"] = ""
+    st.session_state["rv_my_answers_text"] = ""
+    st.session_state["rv_auto_grade_results"] = []
+    st.session_state["rv_auto_grade_error"] = ""
     if clear_wrong_text:
         st.session_state["rv_wrong_numbers_text"] = ""
     st.session_state.pop("rv_practice_kp", None)
@@ -94,6 +111,10 @@ def _apply_restored_snapshot(restored: dict) -> None:
     st.session_state["rv_weak_points"] = restored["weak_points"]
     st.session_state["rv_practice_error"] = ""
     st.session_state["rv_restore_error"] = ""
+    st.session_state["rv_my_answers_text"] = ""
+    st.session_state["rv_auto_grade_results"] = []
+    st.session_state["rv_auto_grade_error"] = ""
+    st.session_state["rv_book_text"] = restored.get("book_text", "")
 
     practice = restored["practice"]
     if practice is not None:
@@ -124,6 +145,10 @@ def _load_full_sample() -> None:
     st.session_state["rv_practice_error"] = ""
     st.session_state["rv_practice_results"] = {}
     st.session_state["rv_practice"] = None
+    st.session_state["rv_my_answers_text"] = ""
+    st.session_state["rv_auto_grade_results"] = []
+    st.session_state["rv_auto_grade_error"] = ""
+    st.session_state["rv_book_text"] = sample_book_text()
 
     if weak_points:
         kp_name = weak_points[0]["knowledge_point"]
@@ -140,6 +165,7 @@ def _handle_upload(
     text_key: str,
     error_key: str,
     max_chars: int,
+    full_text_key: str | None = None,
 ) -> None:
     if uploaded is None:
         return
@@ -155,6 +181,8 @@ def _handle_upload(
         st.session_state[error_key] = str(exc)
         st.session_state[f"{text_key}_note"] = ""
         return
+    if full_text_key:
+        st.session_state[full_text_key] = text
     trimmed, was_truncated = truncate_text(text, max_chars)
     st.session_state[text_key] = trimmed
     st.session_state[error_key] = ""
@@ -182,6 +210,7 @@ def _render_framework_tab() -> None:
         text_key="rv_framework_text",
         error_key="rv_framework_error",
         max_chars=FRAMEWORK_MAX_CHARS,
+        full_text_key="rv_book_text",
     )
     note = st.session_state.get("rv_framework_text_note")
     if uploaded is not None and note:
@@ -227,9 +256,12 @@ def _render_framework_tab() -> None:
                 st.session_state["rv_framework_error"] = str(exc)
             else:
                 st.session_state["rv_framework"] = framework
+                if uploaded is None:
+                    st.session_state["rv_book_text"] = text
 
     if sample_clicked:
         st.session_state["rv_framework"] = sample_framework()
+        st.session_state["rv_book_text"] = sample_book_text()
         st.session_state["rv_framework_error"] = ""
 
     if st.session_state.get("rv_framework_error"):
@@ -340,6 +372,79 @@ def _render_exam_tab() -> None:
         with st.expander("查看解析出的题目", expanded=True):
             st.dataframe(table, hide_index=True)
 
+        with st.expander(
+            "自动判错（可选）",
+            expanded=bool(
+                st.session_state.get("rv_auto_grade_results")
+                or st.session_state.get("rv_auto_grade_error")
+            ),
+        ):
+            st.caption(
+                "把你的答案按行粘贴，例如 `1. A`、`2. √5`。"
+                "自动判分仅作参考，较长的文字题会标为“需人工确认”。"
+            )
+            st.text_area(
+                "我的答案",
+                key="rv_my_answers_text",
+                height=120,
+                placeholder="1. A\n2. √5\n3. 旋转抛物面",
+            )
+            answers_text = str(st.session_state.get("rv_my_answers_text", ""))
+            auto_grade_clicked = st.button(
+                "按我的答案判分",
+                key="rv_auto_grade",
+                disabled=not answers_text.strip(),
+            )
+            if auto_grade_clicked:
+                try:
+                    grade_result = grade_exam_answers(exam, answers_text)
+                except ReviewInputError as exc:
+                    st.session_state["rv_auto_grade_error"] = str(exc)
+                    st.session_state["rv_auto_grade_results"] = []
+                else:
+                    st.session_state["rv_auto_grade_error"] = ""
+                    st.session_state["rv_auto_grade_results"] = grade_result["rows"]
+                    st.session_state["rv_wrong_numbers_text"] = ", ".join(
+                        str(number) for number in grade_result["wrong_numbers"]
+                    )
+
+            if st.session_state.get("rv_auto_grade_error"):
+                st.error(st.session_state["rv_auto_grade_error"])
+
+            auto_grade_rows = st.session_state.get("rv_auto_grade_results", [])
+            if auto_grade_rows:
+                status_counts: dict[str, int] = {}
+                for row in auto_grade_rows:
+                    status_counts[row["status"]] = status_counts.get(row["status"], 0) + 1
+                summary = (
+                    f"答对 {status_counts.get('correct', 0)} 题 · "
+                    f"答错 {status_counts.get('wrong', 0)} 题 · "
+                    f"需人工确认 {status_counts.get('uncertain', 0)} 题 · "
+                    f"未作答 {status_counts.get('unanswered', 0)} 题"
+                )
+                if status_counts.get("no_answer"):
+                    summary += f" · 标准答案未知 {status_counts['no_answer']} 题"
+                st.caption(summary)
+                auto_table = pd.DataFrame(
+                    [
+                        {
+                            "题号": row["number"],
+                            "知识点": row["knowledge_point"],
+                            "我的答案": row["my_answer"] or "（未作答）",
+                            "标准答案": row["standard_answer"],
+                            "判定": AUTO_GRADE_STATUS_LABELS.get(
+                                row["status"], row["status"]
+                            ),
+                        }
+                        for row in auto_grade_rows
+                    ]
+                )
+                st.dataframe(auto_table, hide_index=True)
+                st.caption(
+                    "只有判定为“答错”的题号会自动填进下方错题题号；"
+                    "“需人工确认”的题请自己判断。"
+                )
+
         wrong_text = st.text_input(
             "错题题号",
             key="rv_wrong_numbers_text",
@@ -376,6 +481,12 @@ def _render_exam_tab() -> None:
     wrong_book = st.session_state.get("rv_wrong_book", [])
     if wrong_book:
         st.markdown(f"#### 错题集（{len(wrong_book)} 题）")
+        book_text = str(st.session_state.get("rv_book_text", ""))
+        textbook_chunks = chunk_textbook(book_text) if book_text else ()
+        if textbook_chunks:
+            st.caption(
+                "每道错题下方会从教材原文中自动检索相关段落，并标出页码，供核对。"
+            )
         for question in wrong_book:
             title = (
                 f"第 {question.get('number', '?')} 题 · "
@@ -391,10 +502,35 @@ def _render_exam_tab() -> None:
                 st.markdown(
                     f"**详解**：{question.get('explanation') or '暂无解析。'}"
                 )
+                if textbook_chunks:
+                    query = " ".join(
+                        [
+                            str(question.get("stem", "")),
+                            str(question.get("knowledge_point", "")),
+                            str(question.get("answer", "")),
+                        ]
+                    )
+                    evidence = find_evidence(query, textbook_chunks, limit=2)
+                    if evidence:
+                        st.markdown("**教材依据（自动检索）**")
+                        for chunk in evidence:
+                            label = (
+                                f"第 {chunk.page} 页"
+                                if chunk.page is not None
+                                else "教材原文"
+                            )
+                            st.caption(label)
+                            excerpt = (
+                                chunk.text
+                                if len(chunk.text) <= 280
+                                else chunk.text[:280] + "…"
+                            )
+                            st.markdown(f"> {excerpt}")
+                        st.caption("以上是自动检索到的教材原文片段，供核对，可能不完整。")
         exam_title = (exam or {}).get("title", "")
         st.download_button(
             "下载错题集（Markdown）",
-            data=wrong_book_to_markdown(wrong_book, exam_title),
+            data=wrong_book_to_markdown(wrong_book, exam_title, textbook_chunks),
             file_name="wrong_questions.md",
             mime="text/markdown",
             key="rv_download_wrong_book",
@@ -623,6 +759,7 @@ def render_review_center() -> None:
                 st.session_state.get("rv_framework"),
                 st.session_state.get("rv_exam"),
                 st.session_state.get("rv_practice"),
+                st.session_state.get("rv_book_text"),
             ]
         )
         snapshot = build_review_snapshot(
@@ -630,6 +767,7 @@ def render_review_center() -> None:
             exam=st.session_state.get("rv_exam"),
             wrong_numbers_text=str(st.session_state.get("rv_wrong_numbers_text", "")),
             practice=st.session_state.get("rv_practice"),
+            book_text=str(st.session_state.get("rv_book_text", "")),
         )
         st.download_button(
             "下载复习存档（JSON）",

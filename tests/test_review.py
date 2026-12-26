@@ -12,17 +12,21 @@ from core.review import (
     framework_to_markdown,
     generate_framework_with_ai,
     generate_practice_with_ai,
+    grade_exam_answers,
     make_wrong_book,
+    parse_answer_sheet,
     parse_exam_with_ai,
     parse_review_snapshot,
     parse_wrong_numbers,
     practice_to_markdown,
     sample_exam,
+    sample_book_text,
     sample_framework,
     sample_practice,
     sample_wrong_numbers,
     wrong_book_to_markdown,
 )
+from core.textbook import chunk_textbook, find_evidence
 
 
 def test_sample_framework_has_ids_and_exam_matches_knowledge_points():
@@ -210,6 +214,7 @@ def test_snapshot_roundtrip_rebuilds_derived_data():
         exam=exam,
         wrong_numbers_text="2, 5, 6, 8",
         practice=practice,
+        book_text=sample_book_text(),
     )
     restored = parse_review_snapshot(snapshot)
     assert restored["framework"]["title"] == framework["title"]
@@ -219,6 +224,7 @@ def test_snapshot_roundtrip_rebuilds_derived_data():
     assert restored["weak_points"] == analyze_weak_points(exam, {2, 5, 6, 8})
     assert restored["practice"]["knowledge_point"] == "球面方程"
     assert len(restored["practice"]["questions"]) == 2
+    assert "球面标准方程" in restored["book_text"]
 
 
 def test_snapshot_rejects_wrong_version_or_bad_numbers():
@@ -244,9 +250,103 @@ def test_markdown_exports_contain_content():
 
     framework_md = framework_to_markdown(framework)
     assert "球面方程" in framework_md
-    wrong_md = wrong_book_to_markdown(wrong_book, exam["title"])
+    wrong_md = wrong_book_to_markdown(
+        wrong_book,
+        exam["title"],
+        chunk_textbook(sample_book_text()),
+    )
     assert "错题集" in wrong_md
     assert "第 2 题" in wrong_md
+    assert "教材依据" in wrong_md
+    assert "第 2 页" in wrong_md
     practice_md = practice_to_markdown(practice)
     assert "强化练习" in practice_md
     assert "答案" in practice_md
+
+
+def test_parse_answer_sheet_formats_and_errors():
+    parsed = parse_answer_sheet("1. A\n第2题：√5\n3、-4\n4 -1")
+    assert parsed == {1: "A", 2: "√5", 3: "-4", 4: "-1"}
+    with pytest.raises(ReviewInputError):
+        parse_answer_sheet("A B C")
+    with pytest.raises(ReviewInputError):
+        parse_answer_sheet("1. A\n1. B")
+    with pytest.raises(ReviewInputError):
+        parse_answer_sheet("1. A", valid_numbers={2})
+
+
+def test_grade_exam_answers_marks_correct_answers():
+    exam = sample_exam()
+    answers = """1. 2
+2. sqrt(5)
+3. [2,-1,1]
+4. 0,0,-4
+5. 开口向上的旋转抛物面
+6. 圆柱面
+7. 正六边形
+8. 3*sqrt(3)
+"""
+    result = grade_exam_answers(exam, answers)
+    assert {row["status"] for row in result["rows"]} == {"correct"}
+    assert result["wrong_numbers"] == []
+    assert result["uncertain_numbers"] == []
+
+
+def test_grade_exam_answers_marks_wrong_and_uncertain():
+    exam = sample_exam()
+    answers = """1. 3
+2. √5
+3. (2, 1, 1)
+4. (0, 0, -4)
+5. 圆锥面
+6. 这是一个双曲抛物面，和题目说的曲面完全不同
+7. 正六边形
+8. 2√3
+"""
+    result = grade_exam_answers(exam, answers)
+    by_number = {row["number"]: row["status"] for row in result["rows"]}
+    assert by_number[1] == "wrong"
+    assert by_number[2] == "correct"
+    assert by_number[3] == "wrong"
+    assert by_number[4] == "correct"
+    assert by_number[5] == "wrong"
+    assert by_number[6] == "uncertain"
+    assert by_number[7] == "correct"
+    assert by_number[8] == "wrong"
+    assert result["wrong_numbers"] == [1, 3, 5, 8]
+    assert result["uncertain_numbers"] == [6]
+
+
+def test_grade_exam_answers_maps_multiple_choice_options():
+    exam = {
+        "title": "选择题",
+        "questions": [
+            {
+                "number": 1,
+                "stem": "x^2+y^2=1 表示什么？",
+                "options": ["球面", "圆柱面", "圆锥面"],
+                "answer": "B",
+                "explanation": "",
+                "knowledge_point": "柱面",
+            }
+        ],
+    }
+    assert grade_exam_answers(exam, "1. 圆柱面")["rows"][0]["status"] == "correct"
+    assert grade_exam_answers(exam, "1. 圆锥面")["rows"][0]["status"] == "wrong"
+    assert grade_exam_answers(exam, "1. 不确定")["rows"][0]["status"] == "uncertain"
+
+
+def test_sample_book_evidence_matches_sample_exam_pages():
+    chunks = chunk_textbook(sample_book_text())
+    expected_pages = {1: 2, 2: 2, 3: 1, 4: 1, 5: 3, 6: 3, 7: 4, 8: 4}
+    for question in sample_exam()["questions"]:
+        query = " ".join(
+            [
+                question["stem"],
+                question["knowledge_point"],
+                question["answer"],
+            ]
+        )
+        evidence = find_evidence(query, chunks, limit=1)
+        assert evidence, question["number"]
+        assert evidence[0].page == expected_pages[question["number"]]

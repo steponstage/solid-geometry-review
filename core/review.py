@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import math
 import re
-from typing import Any
+import unicodedata
+from typing import Any, Sequence
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+import sympy as sp
+from sympy.parsing.sympy_parser import (
+    implicit_multiplication_application,
+    parse_expr,
+    standard_transformations,
+)
 
 from .ingest import truncate_text
 from .llm import call_json
 from .sample_data import (
+    SAMPLE_BOOK_TEXT,
     SAMPLE_EXAM,
     SAMPLE_FRAMEWORK,
     SAMPLE_PRACTICE,
     SAMPLE_WRONG_NUMBERS,
 )
+from .textbook import TextbookChunk, find_evidence
 
 
 class ReviewInputError(ValueError):
@@ -270,6 +280,10 @@ def sample_wrong_numbers() -> set[int]:
     return parse_wrong_numbers(SAMPLE_WRONG_NUMBERS)
 
 
+def sample_book_text() -> str:
+    return SAMPLE_BOOK_TEXT
+
+
 def parse_wrong_numbers(text: str, valid_numbers: set[int] | None = None) -> set[int]:
     """Parse strings such as ``2, 5, 6-8`` into a set of question numbers."""
 
@@ -298,6 +312,254 @@ def parse_wrong_numbers(text: str, valid_numbers: set[int] | None = None) -> set
                 "这些题号不在本次试卷中：" + "、".join(str(number) for number in sorted(invalid))
             )
     return numbers
+
+
+_ANSWER_SUPERSCRIPTS = {
+    "⁰": "**0",
+    "¹": "**1",
+    "²": "**2",
+    "³": "**3",
+    "⁴": "**4",
+    "⁵": "**5",
+    "⁶": "**6",
+    "⁷": "**7",
+    "⁸": "**8",
+    "⁹": "**9",
+}
+_ANSWER_NUMERIC_NAMES = {
+    "sin": sp.sin,
+    "cos": sp.cos,
+    "tan": sp.tan,
+    "asin": sp.asin,
+    "acos": sp.acos,
+    "atan": sp.atan,
+    "sinh": sp.sinh,
+    "cosh": sp.cosh,
+    "tanh": sp.tanh,
+    "exp": sp.exp,
+    "log": sp.log,
+    "ln": sp.log,
+    "sqrt": sp.sqrt,
+    "abs": sp.Abs,
+    "pi": sp.pi,
+    "e": sp.E,
+}
+_ANSWER_GLOBAL_DICT = {
+    "__builtins__": {},
+    "Symbol": sp.Symbol,
+    "Integer": sp.Integer,
+    "Float": sp.Float,
+    "Rational": sp.Rational,
+    "Function": sp.Function,
+    **_ANSWER_NUMERIC_NAMES,
+}
+_ANSWER_TRANSFORMATIONS = standard_transformations + (
+    implicit_multiplication_application,
+)
+
+
+def parse_answer_sheet(
+    text: str, valid_numbers: set[int] | None = None
+) -> dict[int, str]:
+    """Parse one-answer-per-line text such as ``1. A`` or ``2、√5``."""
+
+    if not isinstance(text, str) or not text.strip():
+        return {}
+    answers: dict[int, str] = {}
+    for raw_line in text.splitlines():
+        line = unicodedata.normalize("NFKC", raw_line).strip()
+        if not line:
+            continue
+        match = re.match(
+            r"^第?\s*(\d+)\s*题?\s*[.．、:：）)]?\s*(.*)$",
+            line,
+        )
+        if not match:
+            continue
+        number = int(match.group(1))
+        answer = match.group(2).strip()
+        if not answer:
+            continue
+        if number in answers:
+            raise ReviewInputError(f"第 {number} 题在答案里出现了多次，请只保留一个答案。")
+        answers[number] = answer
+
+    if not answers:
+        raise ReviewInputError(
+            "没有识别到答案。请每行写一题，例如：1. A、2. √5。"
+        )
+    if valid_numbers is not None:
+        invalid = set(answers) - set(valid_numbers)
+        if invalid:
+            raise ReviewInputError(
+                "这些题号不在本次试卷中："
+                + "、".join(str(number) for number in sorted(invalid))
+            )
+    return answers
+
+
+def _normalize_answer(text: str) -> str:
+    raw = str(text or "")
+    for superscript, replacement in _ANSWER_SUPERSCRIPTS.items():
+        raw = raw.replace(superscript, replacement)
+    normalized = unicodedata.normalize("NFKC", raw).strip().lower()
+    normalized = normalized.replace("−", "-").replace("－", "-")
+    normalized = re.sub(r"^(标准答案|参考答案|答案)\s*[:：]?", "", normalized)
+    normalized = re.sub(
+        r"[\s，。、；;：:!！?？\"'“”‘’（）()\[\]{}<>《》]", "", normalized
+    )
+    return normalized.rstrip(".")
+
+
+def _numeric_answer_value(text: str) -> float | None:
+    raw = str(text or "")
+    for superscript, replacement in _ANSWER_SUPERSCRIPTS.items():
+        raw = raw.replace(superscript, replacement)
+    normalized = unicodedata.normalize("NFKC", raw).strip().lower()
+    for old, new in {
+        "−": "-",
+        "－": "-",
+        "×": "*",
+        "÷": "/",
+        "π": "pi",
+        "^": "**",
+    }.items():
+        normalized = normalized.replace(old, new)
+    normalized = re.sub(r"√\s*\(([^()]*)\)", r"sqrt(\1)", normalized)
+    normalized = re.sub(r"√\s*([0-9]+(?:\.[0-9]+)?)", r"sqrt(\1)", normalized)
+    if not normalized or not re.fullmatch(r"[0-9a-z+\-*/().\s]+", normalized):
+        return None
+    names = re.findall(r"[a-z_][a-z0-9_]*", normalized)
+    if any(name not in _ANSWER_NUMERIC_NAMES for name in names):
+        return None
+    try:
+        expression = parse_expr(
+            normalized,
+            local_dict={},
+            global_dict=_ANSWER_GLOBAL_DICT,
+            transformations=_ANSWER_TRANSFORMATIONS,
+        )
+        if expression.free_symbols:
+            return None
+        value = complex(sp.N(expression, 20))
+    except Exception:
+        return None
+    if abs(value.imag) > 1e-12:
+        return None
+    real_value = value.real
+    return real_value if math.isfinite(real_value) else None
+
+
+def _answer_contains(first: str, second: str) -> bool:
+    shorter, longer = sorted((first, second), key=len)
+    if len(shorter) < 2 or shorter == longer:
+        return False
+    if not (re.search(r"[\u4e00-\u9fff]", first) or re.search(r"[\u4e00-\u9fff]", second)):
+        return False
+    return shorter in longer
+
+
+def _option_index(question: dict[str, Any], answer: str) -> int | None:
+    options = question.get("options") or []
+    if not options:
+        return None
+    normalized = _normalize_answer(answer)
+    if not normalized:
+        return None
+    if re.fullmatch(r"[a-z]", normalized):
+        index = ord(normalized) - ord("a")
+        return index if 0 <= index < len(options) else None
+    letter_match = re.match(r"^([a-z])[.．、:：）)]\s*(.+)$", normalized)
+    if letter_match:
+        index = ord(letter_match.group(1)) - ord("a")
+        if 0 <= index < len(options):
+            if letter_match.group(2) == _normalize_answer(options[index]):
+                return index
+    for index, option in enumerate(options):
+        option_text = _normalize_answer(option)
+        if not option_text:
+            continue
+        if normalized == option_text:
+            return index
+        letter = chr(ord("a") + index)
+        if normalized == letter + option_text:
+            return index
+        if len(normalized) == len(option_text) + 1 and normalized[0] == letter:
+            if normalized[1:] == option_text:
+                return index
+    return None
+
+
+def _compare_answer(question: dict[str, Any], student_answer: str) -> str:
+    standard = str(question.get("answer") or "未知")
+    normalized_standard = _normalize_answer(standard)
+    normalized_student = _normalize_answer(student_answer)
+    if not normalized_standard or normalized_standard == "未知":
+        return "no_answer"
+    if not normalized_student:
+        return "unanswered"
+    if normalized_standard == normalized_student:
+        return "correct"
+
+    standard_option = _option_index(question, standard)
+    student_option = _option_index(question, student_answer)
+    if standard_option is not None or student_option is not None:
+        if standard_option is not None and student_option is not None:
+            return "correct" if standard_option == student_option else "wrong"
+        return "uncertain"
+
+    if _answer_contains(normalized_standard, normalized_student):
+        return "correct"
+
+    standard_number = _numeric_answer_value(standard)
+    student_number = _numeric_answer_value(student_answer)
+    if standard_number is not None and student_number is not None:
+        return (
+            "correct"
+            if math.isclose(standard_number, student_number, rel_tol=1e-6, abs_tol=1e-9)
+            else "wrong"
+        )
+
+    if max(len(normalized_standard), len(normalized_student)) <= 16:
+        return "wrong"
+    return "uncertain"
+
+
+def grade_exam_answers(exam: dict[str, Any], answers_text: str) -> dict[str, Any]:
+    """Compare a student's answer sheet with the parsed standard answers.
+
+    The result is advisory: short mismatches are flagged as ``wrong`` while
+    longer descriptive mismatches are marked ``uncertain`` for manual review.
+    """
+
+    questions = exam.get("questions", [])
+    valid_numbers = {int(question.get("number", 0)) for question in questions}
+    answers = parse_answer_sheet(answers_text, valid_numbers=valid_numbers)
+    rows: list[dict[str, Any]] = []
+    wrong_numbers: list[int] = []
+    uncertain_numbers: list[int] = []
+    for question in questions:
+        number = int(question.get("number", 0))
+        student_answer = answers.get(number, "")
+        status = _compare_answer(question, student_answer)
+        if status == "wrong":
+            wrong_numbers.append(number)
+        elif status == "uncertain":
+            uncertain_numbers.append(number)
+        rows.append(
+            {
+                "number": number,
+                "knowledge_point": question.get("knowledge_point", "未分类"),
+                "standard_answer": question.get("answer", "未知"),
+                "my_answer": student_answer,
+                "status": status,
+            }
+        )
+    return {
+        "rows": rows,
+        "wrong_numbers": sorted(wrong_numbers),
+        "uncertain_numbers": sorted(uncertain_numbers),
+    }
 
 
 def make_wrong_book(exam: dict[str, Any], wrong_numbers: set[int]) -> list[dict[str, Any]]:
@@ -441,6 +703,7 @@ def build_review_snapshot(
     exam: dict[str, Any] | None,
     wrong_numbers_text: str,
     practice: dict[str, Any] | None,
+    book_text: str = "",
 ) -> dict[str, Any]:
     """Create a portable JSON snapshot of the current review session."""
 
@@ -450,6 +713,7 @@ def build_review_snapshot(
         "exam": exam,
         "wrong_numbers_text": wrong_numbers_text,
         "practice": practice,
+        "book_text": book_text,
     }
 
 
@@ -480,6 +744,9 @@ def parse_review_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     wrong_text = payload.get("wrong_numbers_text", "")
     if not isinstance(wrong_text, str):
         raise ReviewInputError("存档里的错题题号格式不正确。")
+    book_text = payload.get("book_text", "")
+    if not isinstance(book_text, str):
+        raise ReviewInputError("存档里的教材原文格式不正确。")
 
     wrong_numbers: set[int] = set()
     wrong_book: list[dict[str, Any]] = []
@@ -517,6 +784,7 @@ def parse_review_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
         "wrong_book": wrong_book,
         "weak_points": weak_points,
         "practice": practice,
+        "book_text": book_text,
     }
 
 
@@ -541,7 +809,9 @@ def framework_to_markdown(framework: dict[str, Any] | None) -> str:
 
 
 def wrong_book_to_markdown(
-    wrong_book: list[dict[str, Any]], exam_title: str = ""
+    wrong_book: list[dict[str, Any]],
+    exam_title: str = "",
+    textbook_chunks: Sequence[TextbookChunk] = (),
 ) -> str:
     lines = ["# 错题集"]
     if exam_title:
@@ -566,6 +836,24 @@ def wrong_book_to_markdown(
                 f"**详解**：{question.get('explanation') or '暂无解析。'}",
             ]
         )
+        if textbook_chunks:
+            query = " ".join(
+                [
+                    str(question.get("stem", "")),
+                    str(question.get("knowledge_point", "")),
+                    str(question.get("answer", "")),
+                ]
+            )
+            evidence = find_evidence(query, textbook_chunks, limit=2)
+            if evidence:
+                lines.extend(["", "**教材依据（自动检索，供核对）**"])
+                for chunk in evidence:
+                    page_label = (
+                        f"第 {chunk.page} 页"
+                        if chunk.page is not None
+                        else "教材原文"
+                    )
+                    lines.append(f"- {page_label}：{chunk.text}")
     return "\n".join(lines).strip() + "\n"
 
 
